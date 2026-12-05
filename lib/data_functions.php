@@ -2692,11 +2692,9 @@ function buildHistoricContext($actor, $lastNelements = -10,$sqlfilter="", int $t
     )
     " : " ").
     //((false)?" and gamets>".($currentGameTs-(60*60*60*60)):"").
-    " {$ext_sqlfilter2} 
-    or (type='ext_held_item_pickup' or type='ext_held_item_drop')
+    " AND (TRUE {$ext_sqlfilter2}
+    or (type='ext_held_item_pickup' or type='ext_held_item_drop'))
     ORDER BY gamets desc, ts desc, rowid desc LIMIT {$nRecordsLimit} OFFSET 0 ";
-    
-    // Note: Analyce this part: or (type='ext_held_item_pickup' or type='ext_held_item_drop')
 
     // error_log("[BGL] $query");   
     // Keep generic far-away actors out of historic context. Shared narrator rows are flattened on write.
@@ -5057,9 +5055,13 @@ function dataGetMemoryCompanionConditionSql(
             . " OR $column LIKE '%|$narratorName|%' OR $column='$narratorName')";
     }
 
-    $npcEsc = $GLOBALS['db']->escape($npcName);
-    // Literal token match: LIKE would treat % _ and backslash in names as wildcards/escapes.
-    return "(position('|$npcEsc|' in $column) > 0 OR $column='$npcEsc')";
+    require_once __DIR__ . '/twn_identity.php';
+    $conditions = [];
+    foreach (twnIdentityAliases($npcName) as $alias) {
+        $npcEsc = $GLOBALS['db']->escape(mb_strtolower($alias));
+        $conditions[] = "(position('|$npcEsc|' in lower($column)) > 0 OR lower($column)='$npcEsc')";
+    }
+    return '(' . implode(' OR ', $conditions) . ')';
 }
 
 /**
@@ -5663,7 +5665,9 @@ function DataSearchMemoryByVector($rawstring,$npcfilter,$useContextKw=false,$tim
             $rankCombinedSql = "($rankAnySql + $rankAllSql)";
 
             $finalQuery="
-                SELECT rowid,gamets_truncated,
+                SELECT rowid,gamets_truncated,classifier,companions,tags,location,importance,emotion_score,
+                        (SELECT m.speaker FROM public.memory m WHERE m.uid=memory_summary.uid ORDER BY m.rowid DESC LIMIT 1) AS memory_speaker,
+                        (SELECT m.listener FROM public.memory m WHERE m.uid=memory_summary.uid ORDER BY m.rowid DESC LIMIT 1) AS memory_listener,
                         embedding <-> $vectorString as distance,
                          $rankAnySql AS rank_any_fts_raw,
                          $rankAllSql AS rank_all_fts_raw,
@@ -5674,17 +5678,41 @@ function DataSearchMemoryByVector($rawstring,$npcfilter,$useContextKw=false,$tim
                     WHERE embedding IS NOT NULL
                     and $scopeConditionSql
                     and $companionConditionSql
-                    and (gamets_truncated<$timeThreshold or $timeThreshold=0)
+                    and (gamets_truncated<$timeThreshold or $timeThreshold=0
+                         or classifier in ('episode','skyrimnet_import','knowledge'))
                     
                     ORDER BY
                         mixed_distance ASC,
                         distance ASC,
                         gamets_truncated DESC,
                         rowid DESC
-                    LIMIT 50 OFFSET 0
-                ";    
+                ";
             $memory=$GLOBALS["db"]->fetchAll($finalQuery);
-            $singleMemory = chimSelectBestHybridMemoryCandidate($memory);
+            $rankedMemories = [];
+            $v2 = filter_var($GLOBALS['MEMORY_RANK_V2'] ?? true, FILTER_VALIDATE_BOOLEAN);
+            foreach ($memory as $candidate) {
+                $candidate = chimSelectBestHybridMemoryCandidate([$candidate]);
+                if ($candidate === null) continue;
+                $modifier = $GLOBALS['MEMORY_THRESHOLD_MODIFIER'] ?? 0;
+                if ($v2 || ($candidate['rank_all'] + $candidate['rank_any']) / 2 > 0.25 + $modifier
+                    || $candidate['rank_any'] > 0.50 + $modifier) {
+                    $rankedMemories[] = $candidate;
+                    if (!$v2 && count($rankedMemories) === 3) break;
+                }
+            }
+            if ($v2) {
+                // Relevance floor: V2 ranks everything, so drop clearly unrelated memories (MiniLM euclidean distance; unrelated ~1.3+).
+                $maxDist = (float)($GLOBALS['MEMORY_RANK_MAX_DISTANCE'] ?? 1.15);
+                $rankedMemories = array_values(array_filter($rankedMemories, static fn($c) => (float)($c['distance'] ?? 2) <= $maxDist || (float)($c['rank_any'] ?? 0) > 0.5));
+                $rankedMemories = array_slice(chimRankMemoryCandidates($rankedMemories, [
+                    'speaker' => $npcfilter,
+                    'listener' => $GLOBALS['PLAYER_NAME'] ?? '',
+                    'location' => DataLastKnownLocation(),
+                    'gamets' => (int)($GLOBALS['gameRequest'][2] ?? 0),
+                    'query' => $contextKeywords,
+                ]), 0, 3);
+            }
+            $singleMemory = $rankedMemories[0] ?? null;
          
             if (!isset($singleMemory)) {
                 $singleMemory = [
@@ -5725,7 +5753,7 @@ function DataSearchMemoryByVector($rawstring,$npcfilter,$useContextKw=false,$tim
         }
             
     
-    return [$singleMemory];
+    return $rankedMemories;
     
 }
 
@@ -6103,6 +6131,12 @@ function call_llm_internal() {
         }
 
         $position = findFastSentencePosition($buffer,$INCREMENTAL_SENTENCESIZE);
+        if ($totalProcessedData === '' && !in_array($gameRequest[0], ['narration', 'diary'], true)) {
+            $clausePosition = chimFirstClausePosition($buffer, $INCREMENTAL_SENTENCESIZE);
+            if ($clausePosition !== false && ($position === false || $clausePosition < $position)) {
+                $position = $clausePosition;
+            }
+        }
 
         //echo "<$buffer>".PHP_EOL;
         if (($position !== false) && ($gameRequest[0] === "narration" || $position>$INCREMENTAL_SENTENCESIZE)) {

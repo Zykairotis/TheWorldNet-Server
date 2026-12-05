@@ -104,6 +104,15 @@ function chimBuildLatestDiaryContextBlock(string $npcName, array $profileData): 
     return "\n<latest_diary_entry>\n{$escapedText}\n</latest_diary_entry>\n";
 }
 
+// Enable only after the matching plugin binary is deployed; existing clients use text-only keys.
+// Cutover (no container restart): UPDATE general_settings SET value='1', updated_at=now() WHERE id='CHIM_SPEAKER_TTS_CACHE';
+function chimDialogueTtsCacheSeed($speaker, $text): string
+{
+    return (string)($GLOBALS['CHIM_SPEAKER_TTS_CACHE'] ?? '0') === '1'
+        ? trim((string)$speaker) . '|' . trim((string)$text)
+        : (string)$text;
+}
+
 function callConfiguredTts($textString, $mood, $stringforhash)
 {
     $ttsStarted = hrtime(true);
@@ -432,6 +441,15 @@ function findFastSentencePosition($s_string,$min_sentence_size=0) {
         }
     }
     return false;
+}
+
+// Optional first spoken chunk: only a semicolon or colon after 6–10 words.
+// Skip markup and quoted text; ambiguous commas retain sentence-level splitting.
+function chimFirstClausePosition($text, $minimumBytes = 0) {
+    if (strpbrk($text, '*[<"') !== false) return false;
+    if (!preg_match('/^((?:\S+\s+){5,9}\S+[;:])\s+\S/u', $text, $match)) return false;
+    $position = strlen($match[1]) - 1;
+    return $position > $minimumBytes ? $position : false;
 }
 
 function findDotPosition($s_string) {
@@ -1405,6 +1423,15 @@ function returnLines($lines,$writeOutput=true,$beforeSpeechLine=null)
 
         $sentence=$output;
 
+        // SkyrimNet dialogue rules apply to NPC lines, not player speech.
+        if (strcasecmp((string)($GLOBALS['HERIKA_NAME'] ?? ''), 'Player') !== 0) {
+            require_once __DIR__ . '/twn_filters.php';
+            $sentence = twnDialogueRuleFilter($sentence);
+            if ($sentence === null) {
+                unset($GLOBALS['CHIM_SPEECH_TRACE_ID']);
+                continue;
+            }
+        }
         // Preserve the original sentence for subtitles BEFORE any processing
         $inlineNarrationMode = getInlineNarrationMode();
         $inlineNarrationEnabled = $inlineNarrationMode !== 'disabled';
@@ -1621,7 +1648,7 @@ function returnLines($lines,$writeOutput=true,$beforeSpeechLine=null)
                     $GLOBALS['CHIM_SPEECH_TRACE_ID'] = $narratorUtteranceId;
                     chimSpeechTrace('sentence_ready');
                     // Generate TTS for narration using the configured TTS function
-                    $narratorTtsOutput = callConfiguredTts($narrationForSpeech, "default", $narrationTtsCacheText);
+                    $narratorTtsOutput = callConfiguredTts($narrationForSpeech, "default", chimDialogueTtsCacheSeed('The Narrator', $narrationForSubtitles));
                     $inlineNarrationTtsCompleted = true;
 
                     // Track narrator TTS output
@@ -1741,11 +1768,12 @@ function returnLines($lines,$writeOutput=true,$beforeSpeechLine=null)
                 pipeline_status_set('tts', true);
 
                 // Generate regular TTS (either full text if no narration, or just dialogue after narration)
-                $ttsOutput = callNpcTtsWithFallback($responseForSpeech, $mood, $responseForSubtitles); // Third parameter is used to calculate md5 hash, must be the same as the text sent as main response.
+                $dialogueCacheSeed = chimDialogueTtsCacheSeed($GLOBALS['HERIKA_NAME'], $responseForSubtitles);
+                $ttsOutput = callNpcTtsWithFallback($responseForSpeech, $mood, $dialogueCacheSeed);
                 if (!$ttsOutput) {
                     if (isset($GLOBALS["TTS_FALLBACK_FNCT"])) {
                         $activePresetId = getActiveTtsFilterPresetId();
-                        $filteredCache = is_file(dirname(__DIR__) . '/soundcache/' . md5(trim($responseForSubtitles)) . '.wav.ttsfilter');
+                        $filteredCache = is_file(dirname(__DIR__) . '/soundcache/' . md5(trim($dialogueCacheSeed)) . '.wav.ttsfilter');
                         $requiresFreshAudio = $activePresetId !== 'none' || $filteredCache;
                         $hadAvoidTtsCache = array_key_exists('AVOID_TTS_CACHE', $GLOBALS);
                         $previousAvoidTtsCache = $GLOBALS['AVOID_TTS_CACHE'] ?? null;
@@ -1755,7 +1783,7 @@ function returnLines($lines,$writeOutput=true,$beforeSpeechLine=null)
 
                         try {
                             chimSpeechTrace('tts_started', ['connector' => 'legacy_fallback']);
-                            $ttsOutput = $GLOBALS["TTS_FALLBACK_FNCT"]($responseForSpeech, $mood, $responseForSubtitles);
+                            $ttsOutput = $GLOBALS["TTS_FALLBACK_FNCT"]($responseForSpeech, $mood, $dialogueCacheSeed);
                             chimSpeechTrace($ttsOutput ? 'tts_completed' : 'tts_failed', ['connector' => 'legacy_fallback']);
                         } finally {
                             if ($requiresFreshAudio) {
@@ -2239,6 +2267,9 @@ function returnLines($lines,$writeOutput=true,$beforeSpeechLine=null)
 function logMemory($speaker, $listener, $message, $momentum, $gamets,$event,$ts)
 {
     global $db;
+    require_once __DIR__ . '/twn_identity.php';
+    $speaker = twnIdentityCanonical((string)$speaker);
+    $listener = twnIdentityCanonical((string)$listener);
 
     $db->insert(
         'memory',
@@ -2936,56 +2967,34 @@ function offerMemory($gameRequest, $useLocationContext = false)
     }
    
     
-    if (isset($memories[0])) {
-        Logger::trace(print_r($memories[0],true));
+    return chimFormatRecalledMemories($memories, $gameRequest[2], getGametsLimitFor($GLOBALS['HERIKA_NAME']));
+}
 
-        if (($memories[0]["rank_any"]==$memories[0]["rank_all"])&&($memories[0]["rank_any"]> (0.25+$GLOBALS["MEMORY_THRESHOLD_MODIFIER"]) )) {
-            
-            $memory=(isset($memories[0]["summary"])?$memories[0]["summary"]:"");
-            
-        } else if ((($memories[0]["rank_all"]+$memories[0]["rank_any"])/2)> (0.25+ $GLOBALS["MEMORY_THRESHOLD_MODIFIER"])) {
-            
-            $memory=(isset($memories[0]["summary"])?$memories[0]["summary"]:"");
-            
-        } else if ((($memories[0]["rank_all"]+$memories[0]["rank_any"])/2)>0.05 && false) {//This is too low
-            
-            $memory=(isset($memories[0]["summary"])?$memories[0]["summary"]:"");
-            
-        } else if (($memories[0]["rank_any"]> (0.50 + $GLOBALS["MEMORY_THRESHOLD_MODIFIER"])) && isset($memories[0]["mixed_distance"])) {// Search by mixed vector/fts .
-            
-            $memory=(isset($memories[0]["summary"])?$memories[0]["summary"]:"");
-            
-        } else {
-           Logger::trace("[MEMORY] Memory discarded by scoring");
-           error_log("[MEMORY] Memory discarded by scoring");
-           return "";
+function chimFormatRecalledMemories($memories, $currentGamets, $contextHours): string
+{
+    $formatted = [];
+    foreach (is_array($memories) ? $memories : [] as $candidate) {
+        $rankAny = $candidate['rank_any'] ?? 0;
+        $rankAll = $candidate['rank_all'] ?? 0;
+        $modifier = $GLOBALS['MEMORY_THRESHOLD_MODIFIER'] ?? 0;
+        if (($rankAny + $rankAll) / 2 <= 0.25 + $modifier
+            && !($rankAny > 0.50 + $modifier && isset($candidate['mixed_distance']))) continue;
+        $summary = trim(preg_replace('/#Tags:.*/', '', $candidate['summary'] ?? ''));
+        if ($summary === '') continue;
+        $classifier = $candidate['classifier'] ?? null;
+        $historical = in_array($classifier, ['episode', 'skyrimnet_import'], true);
+        $memoryGamets = $candidate['gamets_truncated'] ?? null;
+        $ageLabel = chimMemoryAgeLabel($memoryGamets, $currentGamets, $classifier);
+        if ($ageLabel === null) continue;
+        if (!$historical && $ageLabel !== 'Date unknown') {
+            $hoursAgo = round(($currentGamets - $memoryGamets) * 0.0000024, 0);
+            if ($hoursAgo <= $contextHours) continue;
         }
-    } else {
-        Logger::trace("[MEMORY] Memory not found");
-        error_log("[MEMORY] Memory not found");
-        return "";
+        $formatted[] = $ageLabel . ' ... ' . preg_replace('/\s+/u', ' ', $summary);
+        if (count($formatted) === 3) break;
     }
-    
-    if (!empty($memory)) {
-        Logger::trace("adding date to memory <".substr($memory,0,25)."...>");
-        $memoryGamets = $memories[0]['gamets_truncated'] ?? null;
-        $ageLabel = chimMemoryAgeLabel($memoryGamets, $gameRequest[2]);
-        if ($ageLabel === null) return ''; // A recalled event must not be from a future timeline.
-        if ($ageLabel !== 'Date unknown') {
-            $hoursAgo = round(($gameRequest[2] - $memoryGamets) * 0.0000024, 0);
-            if ($hoursAgo <= getGametsLimitFor($GLOBALS['HERIKA_NAME'])) return '';
-        }
-        $s_prefix = $ageLabel . ' ... ';
-        $pattern = '/#Tags:.*/';
-        $replacement = '';
-        $output = preg_replace($pattern, $replacement, $memory);
-        $memory = $s_prefix . $output;
-        Logger::trace("Final memory <".substr($memory,0,25)."...>");
-        error_log("Final memory <".substr($memory,0,25)."...>");
-
-    }
-    error_log("[MEMORY] Returning memory");
-    return ($memory);
+    $budget = intdiv(700 - max(0, count($formatted) - 1), max(1, count($formatted)));
+    return implode("\n", array_map(fn($entry) => mb_substr($entry, 0, $budget, 'UTF-8'), $formatted));
 }
 
 function offerMemoryNew($gameRequest, $DIALOGUE_TARGET)

@@ -564,6 +564,8 @@ if ($gameRequest[0] == "wipe") { // Reset reponses if init sent (Think about thi
             $npcMaster->updateByArray($destNpc);
             Logger::info("Updated {$destNpcName} inventory (added {$itemCount}x {$itemName})");
         }
+        // Preserve the observed transfer for witnessed episode memory.
+        logEvent($gameRequest);
     } else {
         Logger::warn("itemtransfer: Could not parse message format: {$message}");
     }
@@ -1112,6 +1114,7 @@ if ($gameRequest[0] == "wipe") { // Reset reponses if init sent (Think about thi
 
 } elseif ($gameRequest[0] == "death") {
 
+    logEvent($gameRequest); // witnessed deaths feed episode memory (people = nearby agents)
     $MUST_END = true;
 
 } elseif (in_array($gameRequest[0], ['quest', 'narrator_quest_comment'], true)) {
@@ -1597,11 +1600,30 @@ if ($gameRequest[0] == "wipe") { // Reset reponses if init sent (Think about thi
             foreach ($arrFormIdNames as $factionInfo) {
                 $mapFormIdNames[($factionInfo['formid'])] = $factionInfo['name'];
             }
-            // Finally, fill the faction names in the factionList
+            // Runtime faction names take precedence. Vanilla IDs may be resolved
+            // from the shipped seed even before the game sends faction names.
+            $vanillaNames = [];
+            $vanillaIds = [];
+            foreach ($factionList as $faction) {
+                if (strcasecmp($faction['plugin'] ?? '', 'Skyrim.esm') === 0 && !empty($faction['local_formid'])) {
+                    $vanillaIds[] = $faction['local_formid'];
+                }
+            }
+            if ($vanillaIds) {
+                $escapedVanillaIds = array_map([$db, 'escape'], array_values(array_unique($vanillaIds)));
+                foreach ($db->fetchAll("select formid,name from faction_vanilla where formid in ('" . implode("','", $escapedVanillaIds) . "')") as $info) {
+                    $vanillaNames[$info['formid']] = $info['name'];
+                }
+            }
             if (isset($splitNameBase[42])) {
                 foreach ($factionList as &$faction) {
-                    $faction["name"] = $mapFormIdNames[$faction["formid"]] ?? 'Unknown Faction';
+                    $name = trim((string) ($mapFormIdNames[$faction['formid']] ?? ''));
+                    if ($name === '' || $name === 'Unknown Faction' || preg_match('/^0x?[0-9a-f]+$/i', $name)) {
+                        $name = $vanillaNames[$faction['local_formid'] ?? ''] ?? '';
+                    }
+                    $faction['name'] = $name !== '' ? $name : 'Unknown Faction';
                 }
+                unset($faction);
             }
 
         }

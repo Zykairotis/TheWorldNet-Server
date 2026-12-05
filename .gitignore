@@ -19,3 +19,10 @@ conf/conf_*.php
 */Zone.Identifier
 /data/pictures/gallery/*
 !/data/pictures/gallery/.placeholder
+
+# TheWorldNet: local backups and runtime state
+*.pre-*
+*.orig
+/data/.manager.state.json
+/data/pipeline_status.json
+/conf/chim_interaction/

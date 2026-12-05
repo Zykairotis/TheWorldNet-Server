@@ -2,6 +2,25 @@
 require_once dirname(__DIR__) . '/lib/speech_trace.php';
 
 
+// Breeze stores voices as sn_<voicetype>_<hash>; CHIM names them by Skyrim voice type (femalenord, maleeventoned...).
+// conf/breeze_voices.json maps one to the other (see scripts/gen-breeze-voices.py). Unknown types fall back by gender.
+if (!function_exists('chimBreezeVoiceId')) {
+	function chimBreezeVoiceId($voice, $gender = '') {
+		static $map = null;
+		if ($map === null) {
+			$file = dirname(__DIR__) . '/conf/breeze_voices.json';
+			$map = is_file($file) ? (json_decode(file_get_contents($file), true) ?: []) : [];
+		}
+		$voice = trim(strval($voice));
+		if (preg_match('/^sn_/i', $voice) || empty($map)) return $voice;   // already a Breeze id, or no map available
+		$type = preg_replace('/^voice_/', '', strtolower($voice));
+		$type = preg_replace('/[^a-z0-9]/', '', $type);
+		if ($type !== '' && isset($map[$type])) return $map[$type];
+		$female = stripos($gender, 'female') !== false || ($gender === '' && strpos($type, 'female') !== false);
+		return $map[$female ? 'femalenord' : 'malenord'] ?? $voice;
+	}
+}
+
 $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 
 
@@ -31,21 +50,23 @@ $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 	);
 	
 	// Determine voice to use
-	$voice = $GLOBALS["TTS"]["openai"]["voice"];
+	$voice = $GLOBALS["TTS"]["openai"]["voice"] ?? '';
 	if (isset($GLOBALS["PATCH_OVERRIDE_VOICE"]) && !empty($GLOBALS["PATCH_OVERRIDE_VOICE"])) {
 		$voice = $GLOBALS["PATCH_OVERRIDE_VOICE"];
 	}
+	$voice = chimBreezeVoiceId($voice, strval($GLOBALS["CHIM_CORE_CURRENT_NPC_DATA"]["gender"] ?? ''));
 		
 	// Request data
 	$data = array(
 		'input' => "$textString",
 		'model' => $GLOBALS["TTS"]["openai"]["model_id"],
 		'voice' => $voice,
-		'style' => $GLOBALS["TTS"]["openai"]["style"]+0
+		'style' => ($GLOBALS["TTS"]["openai"]["style"] ?? 0)+0
 		);
 		
-		// add instructions if using gpt-4o-mini-tts
-		if ($GLOBALS["TTS"]["openai"]["model_id"] == "gpt-4o-mini-tts") {
+		// Compatible shims may opt in to instructions with other model IDs.
+		if ($GLOBALS["TTS"]["openai"]["model_id"] == "gpt-4o-mini-tts" || !empty($GLOBALS["TTS"]["openai"]["breeze_instructions"])) {
+			$data["instructions"] = "";
 			if ($mood && $mood != "default") {
 				$data["instructions"] = "Emotion: $mood\n";
 			}
@@ -60,7 +81,8 @@ $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 			'http' => array(
 				'method' => 'POST',
 				'header' => implode("\r\n", $headers),
-				'content' => json_encode($data)
+				'content' => json_encode($data),
+				'timeout' => 25
 			)
 		);
 
@@ -79,7 +101,27 @@ $GLOBALS["TTS_IN_USE"]=function($textString, $mood , $stringforhash) {
 			$wavName=dirname((__FILE__)) . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "soundcache/" . md5(trim($stringforhash)) . ".wav";
 			file_put_contents($mp3Name, trim($response));
 			$startTimeTrans = microtime(true);
-			shell_exec("ffmpeg -y -i $mp3Name -filter:a \"speechnorm=e=6:r=0.0001:l=1\" $wavName 2>/dev/null >/dev/null");
+			if (substr($response, 0, 4) === "RIFF") {
+				// Already WAV (Breeze shim): no ffmpeg needed. Write the raw bytes (trim() above would cut the trailing
+				// zero bytes of the audio) and make the header sizes match the real length.
+				$wav = $response;
+				$len = strlen($wav);
+				$pos = 12;
+				while ($pos + 8 <= $len) {
+					$chunkId = substr($wav, $pos, 4);
+					$chunkSize = unpack('V', substr($wav, $pos + 4, 4))[1];
+					if ($chunkId === 'data') {
+						$wav = substr($wav, 0, $pos + 4) . pack('V', $len - $pos - 8) . substr($wav, $pos + 8);
+						break;
+					}
+					$pos += 8 + $chunkSize + ($chunkSize & 1);
+				}
+				$wav = substr($wav, 0, 4) . pack('V', $len - 8) . substr($wav, 8);
+				file_put_contents($wavName, $wav);
+				@unlink($mp3Name);
+			} else {
+				shell_exec("ffmpeg -y -i $mp3Name -filter:a \"speechnorm=e=6:r=0.0001:l=1\" $wavName 2>/dev/null >/dev/null");
+			}
 			$endTimeTrans = microtime(true)-$startTimeTrans;
             //file_put_contents(dirname((__FILE__)) . DIRECTORY_SEPARATOR . ".." . DIRECTORY_SEPARATOR . "soundcache/" . md5(trim($stringforhash)) . ".mp3", trim($response));
 			//$finalData=MP3toWav($response,strlen($response));

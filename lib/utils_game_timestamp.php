@@ -212,13 +212,15 @@ if (!function_exists('chimSkyrimStartTimestamp')) {
 //----------------------------------------------------------------
 
 // Render recall age from game time; summaries may span events, so ages are approximate.
-function chimMemoryAgeLabel($memoryGamets, $currentGamets): ?string {
+function chimMemoryAgeLabel($memoryGamets, $currentGamets, $classifier = null): ?string {
     if (!is_numeric($memoryGamets) || !is_numeric($currentGamets)
         || !is_finite((float)$memoryGamets) || !is_finite((float)$currentGamets)
         || $memoryGamets <= 0 || $currentGamets <= 0) {
         return 'Date unknown';
     }
-    if ($memoryGamets > $currentGamets) return null;
+    if ($memoryGamets > $currentGamets) {
+        return in_array($classifier, ['episode', 'skyrimnet_import'], true) ? 'Date unknown' : null;
+    }
 
     $days = ($currentGamets - $memoryGamets) * 0.0000001;
     if ($days < 1) {

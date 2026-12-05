@@ -2084,7 +2084,11 @@ error_log("TRACE:\t".__LINE__. "\t".__FILE__.":\t".(microtime(true) - $startTime
 
 if (in_array($gameRequest[0],["inputtext","inputtext_s","ginputtext","ginputtext_s","narrator_inputtext","rechat","narration","continue","continue_group"]) ) {
 
-    $memoryInjection=offerMemory($gameRequest);
+    try {
+        $memoryInjection=offerMemory($gameRequest);
+    } catch (Throwable $e) {
+        $memoryInjection=''; // Recall is optional if its backend is unavailable.
+    }
     //Logger::info("Memory injection:".json_encode($memoryInjection));
 
     if (!empty($memoryInjection)) {
@@ -2101,6 +2105,22 @@ if (in_array($gameRequest[0],["inputtext","inputtext_s","ginputtext","ginputtext
 } else
      $memoryInjectionCtx=[];
 
+// Explicit actor-owned knowledge is independent of semantic recall.
+if (in_array($gameRequest[0], ['inputtext','inputtext_s','ginputtext','ginputtext_s','rechat','continue','continue_group'], true)) {
+    try {
+        $speaker = trim((string)($GLOBALS['HERIKA_NAME'] ?? ''));
+        if ($speaker !== '') {
+            $escaped = $GLOBALS['db']->escape($speaker);
+            $facts = $GLOBALS['db']->fetchAll("SELECT s.summary FROM public.memory_summary s WHERE s.classifier='knowledge' AND EXISTS (SELECT 1 FROM public.memory m WHERE m.uid=s.uid AND m.speaker='$escaped') ORDER BY s.rowid DESC LIMIT 5");
+            $lines = [];
+            foreach ($facts as $fact) {
+                $text = trim(preg_replace('/[\\r\\n\\x00-\\x1f]+/u', ' ', (string)($fact['summary'] ?? '')));
+                if ($text !== '') $lines[] = '- ' . mb_substr($text, 0, 500);
+            }
+            if ($lines) $memoryInjectionCtx[] = ['role'=>'user', 'content'=>"Known facts for $speaker:\n" . implode("\n", $lines)];
+        }
+    } catch (Throwable $e) { error_log('Knowledge injection unavailable: ' . get_class($e)); }
+}
 chimRequestPerformanceMark('memory_ready');
 error_log("TRACE:\t".__LINE__. "\t".__FILE__.":\t".(microtime(true) - $startTime));
 
@@ -2578,6 +2598,16 @@ $questContext = chimQuestEngineBuildPromptContext(
 );
 if ($questContext !== '') {
     $dynamicBiography .= $questContext;
+}
+require_once __DIR__ . '/lib/world_awareness.php';
+$dynamicBiography .= chimWorldAwarenessBlock($db, (string)($GLOBALS['HERIKA_NAME'] ?? ''), (string)($GLOBALS['CACHE_LOCATION'] ?? ''), (string)($memoryInjection ?? ''));
+try {
+    if (chimGetGeneralSettingBool('TWN_SITUATION_BLOCK', true)) {
+        require_once __DIR__ . '/lib/twn_context.php';
+        $dynamicBiography .= "\n" . twnContextBlock($GLOBALS['HERIKA_NAME'] ?? '', $db);
+    }
+} catch (Throwable $e) {
+    Logger::warn('Situation context failed: ' . $e->getMessage());
 }
 
 if (!empty($GLOBALS["OGHMA_HINT"])) {

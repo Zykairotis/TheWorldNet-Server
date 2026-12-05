@@ -128,10 +128,8 @@ try {
             handleLowProcessActorsUpdate($data, $npcMaster);
             break;
         case 'quest_event':
-            $responseBody = chimQuestEngineJsonEncode(chimQuestEngineHandleEvent(
-                $data['event_type'] ?? '',
-                (isset($data['payload']) && is_array($data['payload'])) ? $data['payload'] : $data
-            ));
+            require_once __DIR__ . '/lib/world_events_ingest.php';
+            $responseBody = chimQuestEngineJsonEncode(chimWorldEventsDispatch($data));
             $responseIsJson = true;
             break;
         case 'quest_action_poll':

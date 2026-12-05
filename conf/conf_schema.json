@@ -522,6 +522,7 @@
       "MODEL": {"type":"select","values":["gemini-2.5-flash","gemini-2.5-flash-lite","gemini-2.5-pro"],"description":"Gemini model. 2.5 Flash recommended for best speed and quality."}
     }, "PARAKEET": {
       "_title":"parakeet-api-server",
+      "URL": {"type":"string","description":"OpenAI-compatible transcription endpoint.","default":"http://localhost:8022/v1/audio/transcriptions"},
       "LANG": {"type":"string","description":"Language to detect for STT."}
     }, "INWORLD": {
       "_title":"Inworld STT",

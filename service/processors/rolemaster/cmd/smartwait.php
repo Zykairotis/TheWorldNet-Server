@@ -212,11 +212,11 @@ foreach (preg_split('/\R+/u', $sceneText) as $paragraph) {
         if ($ttsExpected) {
             // The client fetches audio by the hash of the subtitle it displays.
             try {
-                callConfiguredTts($speech, 'default', $subtitle);
+                callConfiguredTts($speech, 'default', chimDialogueTtsCacheSeed(Narrator::CANONICAL_NAME, $subtitle));
             } catch (\Throwable $e) {
                 Logger::warn('[SMARTWAIT] Narration audio failed: ' . $e->getMessage());
             }
-            $audio = $GLOBALS["ENGINE_ROOT"] . '/soundcache/' . md5(trim($subtitle)) . '.wav';
+            $audio = $GLOBALS["ENGINE_ROOT"] . '/soundcache/' . md5(trim(chimDialogueTtsCacheSeed(Narrator::CANONICAL_NAME, $subtitle))) . '.wav';
             if (!is_file($audio) || filesize($audio) <= 44) $ttsFailed = true;
         }
         $phonetic = $speech !== $subtitle ? $speech : '';

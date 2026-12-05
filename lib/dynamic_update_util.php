@@ -21,11 +21,19 @@ function processNearbyDiary($gameRequest, $eventType) {
 function generateNearbyDiary($npcName, $gameRequest, $eventType) {
     global $db;
 
-    $defaultDiaryConnector = function_exists('chimResolveDiaryConnectorName') ? chimResolveDiaryConnectorName() : null;
-    if ($defaultDiaryConnector === null) {
-        Logger::info("DIARY_NEARBY: No diary connector configured for $npcName");
+    require_once __DIR__ . '/player_diary_connector.php';
+    $diaryResolution = chimResolvePlayerDiaryConnectorFromDefaultProfile();
+    $diaryConnectorData = $diaryResolution['connector_data'] ?? null;
+    if (!is_array($diaryConnectorData) || empty($diaryConnectorData['driver'])) {
+        Logger::warn("DIARY_NEARBY: No default profile diary connector for $npcName");
         return false;
     }
+    $diaryConnectorManager = new LLMConnector();
+    $savedConnector = $GLOBALS['CONNECTOR'] ?? null;
+    $savedCurrentConnectorData = $GLOBALS['CHIM_CORE_CURRENT_CONNECTOR_DATA'] ?? null;
+    $diaryConnectorManager->setOldGlobals($diaryConnectorData);
+    $GLOBALS['CHIM_CORE_CURRENT_CONNECTOR_DATA'] = $diaryConnectorData;
+    $defaultDiaryConnector = $diaryConnectorData['driver'];
     
     // Temporarily switch context to this NPC
     $originalHerikaName = $GLOBALS["HERIKA_NAME"];
@@ -77,9 +85,9 @@ function generateNearbyDiary($npcName, $gameRequest, $eventType) {
             Logger::info("DIARY_NEARBY: Using default profile for $npcName");
         }
 
-        $resolvedDiaryConnector = function_exists('chimResolveDiaryConnectorName')
-            ? chimResolveDiaryConnectorName($NPC_CONF["CONNECTORS_DIARY"] ?? $defaultDiaryConnector)
-            : $defaultDiaryConnector;
+        // The profile connector is authoritative; legacy CONNECTORS_DIARY may name
+        // a different, unconfigured provider even when the profile is valid.
+        $resolvedDiaryConnector = $defaultDiaryConnector;
         if ($resolvedDiaryConnector === null) {
             Logger::warn("DIARY_NEARBY: Unable to resolve diary connector for $npcName");
             return false;
@@ -120,6 +128,13 @@ function generateNearbyDiary($npcName, $gameRequest, $eventType) {
             $prompt[] = ["role" => "user", "content" => "Recent context: " . $historyData];
         }
 
+        // Explicit actor-owned facts take precedence over stale dialogue history.
+        require_once __DIR__ . '/twn_identity.php';
+        $names = array_map(static fn($name) => "'" . $db->escape(mb_strtolower($name)) . "'", twnIdentityAliases($npcName));
+        $facts = $db->fetchAll("SELECT s.summary FROM memory_summary s WHERE s.classifier='knowledge' AND EXISTS (SELECT 1 FROM memory m WHERE m.uid=s.uid AND lower(m.speaker) IN (" . implode(',', $names) . ")) ORDER BY s.rowid DESC LIMIT 5");
+        if ($facts) {
+            $prompt[] = ['role'=>'user', 'content'=>"Established current facts; prefer these over contradictory old dialogue:\n" . implode("\n", array_column($facts, 'summary'))];
+        }
         $diaryPrompt = strtr($GLOBALS["DIARY_PROMPT"], ['#HERIKA_NAME#'=>$npcName,'#PLAYER_NAME#'=>$NPC_CONF["PLAYER_NAME"]]);
         $prompt[] = ["role" => "user", "content" => $diaryPrompt];
 
@@ -214,9 +229,16 @@ function generateNearbyDiary($npcName, $gameRequest, $eventType) {
             return true;
         }
         
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
         Logger::error("DIARY_NEARBY: Error generating diary for $npcName: " . $e->getMessage());
     } finally {
+        if (isset($originalGameRequest)) {
+            $GLOBALS['gameRequest'] = $originalGameRequest;
+        } else {
+            unset($GLOBALS['gameRequest']);
+        }
+        if ($savedConnector === null) unset($GLOBALS['CONNECTOR']); else $GLOBALS['CONNECTOR'] = $savedConnector;
+        if ($savedCurrentConnectorData === null) unset($GLOBALS['CHIM_CORE_CURRENT_CONNECTOR_DATA']); else $GLOBALS['CHIM_CORE_CURRENT_CONNECTOR_DATA'] = $savedCurrentConnectorData;
         // Restore original context
         $GLOBALS["HERIKA_NAME"] = $originalHerikaName;
         
@@ -1022,6 +1044,14 @@ function generateFollowerDiary($followerName, $gameRequest, $eventType) {
         $historyData = chimRenderNarratorContextText($historyData);
     }
 
+    if ($followerName !== 'The Narrator') {
+        require_once __DIR__ . '/twn_identity.php';
+        $names = array_map(static fn($name) => "'" . $db->escape(mb_strtolower($name)) . "'", twnIdentityAliases($followerName));
+        $facts = $db->fetchAll("SELECT s.summary FROM memory_summary s WHERE s.classifier='knowledge' AND EXISTS (SELECT 1 FROM memory m WHERE m.uid=s.uid AND lower(m.speaker) IN (" . implode(',', $names) . ")) ORDER BY s.rowid DESC LIMIT 5");
+        if ($facts) {
+            $prompt[] = ['role' => 'user', 'content' => "Established current facts; prefer these over contradictory old dialogue:\n" . implode("\n", array_column($facts, 'summary'))];
+        }
+    }
     $diaryPrompt=strtr($GLOBALS["DIARY_PROMPT"],['{$GLOBALS["HERIKA_NAME"]}'=>$promptCharacterName,'{$GLOBALS["PLAYER_NAME"]}'=>$GLOBALS["PLAYER_NAME"],"#PLAYER_NAME#"=>$GLOBALS["PLAYER_NAME"],"#HERIKA_NAME#"=>$promptCharacterName,"#NARRATOR_NAME#"=>function_exists('chimGetNarratorRoleplayName') ? chimGetNarratorRoleplayName() : 'The Narrator']);
 
     $prompt[] = 
@@ -1315,6 +1345,14 @@ function updateDynamicProfileField($npcName, $field, $historyData) {
             ["role" => "user", "content" => ReplacePlayerNamePlaceholder($updatePrompt)]
         ];
         
+        if (!$isNarrator) {
+            require_once __DIR__ . '/twn_identity.php';
+            $names = array_map(static fn($name) => "'" . $GLOBALS['db']->escape(mb_strtolower($name)) . "'", twnIdentityAliases($npcName));
+            $facts = $GLOBALS['db']->fetchAll("SELECT s.summary FROM memory_summary s WHERE s.classifier='knowledge' AND EXISTS (SELECT 1 FROM memory m WHERE m.uid=s.uid AND lower(m.speaker) IN (" . implode(',', $names) . ")) ORDER BY s.rowid DESC LIMIT 5");
+            if ($facts) {
+                $prompt[] = ['role' => 'user', 'content' => "Established current facts; prefer these over contradictory old dialogue:\n" . implode("\n", array_column($facts, 'summary'))];
+            }
+        }
         $contextData = array_merge($head, $prompt);
         if (function_exists('chimApplyNarratorRoleplayNameToContext')) {
             $contextData = chimApplyNarratorRoleplayNameToContext($contextData);

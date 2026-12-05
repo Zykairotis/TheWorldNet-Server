@@ -17,7 +17,7 @@ function stt($file)
     $GLOBALS["db"] = new sql();
     error_log("TRACE");
     $additionalKeywords = lastKeyWords(30, ["chat","chatme","DRO-VAH!"]);
-    $url = "http://localhost:8022/v1/audio/transcriptions";
+    $url = $GLOBALS["STT"]["PARAKEET"]["URL"] ?? "http://localhost:8022/v1/audio/transcriptions";
 
     $lang = isset($GLOBALS["STT"]["PARAKEET"]["LANG"]) ? $GLOBALS["STT"]["PARAKEET"]["LANG"] : "en";
 
@@ -37,7 +37,7 @@ function stt($file)
             .$fileContent . "\r\n"
             ."--{$boundary}\r\n"
             ."Content-Disposition: form-data; name=\"model\"\r\n\r\n"
-            ."whisper-1\r\n"
+            ."parakeet\r\n"
             ."--{$boundary}\r\n"
             ."Content-Disposition: form-data; name=\"prompt\"\r\n\r\n"
             ."{$GLOBALS["HERIKA_NAME"]},Dragonborn,Whiterun,$additionalKeywords\r\n"
@@ -53,25 +53,17 @@ function stt($file)
             .$fileContent . "\r\n"
             ."--{$boundary}\r\n"
             ."Content-Disposition: form-data; name=\"model\"\r\n\r\n"
-            ."whisper-1\r\n"
+            ."parakeet\r\n"
             ."--{$boundary}--\r\n";
     }
 
-    // Resolve API key: prefer API Badge 'OpenAI', fallback to STT conf
-    $apiKey = '';
-    try {
-        if (!isset($GLOBALS["db"]) || !$GLOBALS["db"]) $GLOBALS["db"] = new sql();
-        $row = $GLOBALS["db"]->fetchOne("SELECT api_key FROM core_api_badge WHERE lower(label)='openai' LIMIT 1");
-        if (is_array($row) && !empty($row['api_key'])) $apiKey = trim($row['api_key']);
-    } catch (Throwable $_e) {}
-    if ($apiKey === '') {
-        $apiKey = trim($GLOBALS["STT"]["PARAKEET"]["API_KEY"] ?? '');
-    }
+    // Only send credentials explicitly configured for this connector.
+    $apiKey = trim($GLOBALS["STT"]["PARAKEET"]["API_KEY"] ?? '');
 
     $contextOptions = [
         'http' => [
             'method' => 'POST',
-            'header' => "Authorization: Bearer {$apiKey}\r\n".
+            'header' => ($apiKey !== '' ? "Authorization: Bearer {$apiKey}\r\n" : '').
                         "Content-Type: {$contentType}\r\n".
                         "Content-Length: " . strlen($multipartBody) . "\r\n",
             'content' => $multipartBody,
